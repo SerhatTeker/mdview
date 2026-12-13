@@ -83,6 +83,7 @@ func newTestServer(t *testing.T) (*server, *httptest.Server, string) {
 	t.Cleanup(func() {
 		close(done)
 		ts.Close()
+		s.root.Close()
 	})
 	return s, ts, outside
 }
@@ -267,22 +268,36 @@ func (b *syncBuffer) String() string {
 // started is a run of the whole command on a fresh doc.md.
 type started struct {
 	url    string
-	code   chan int // gets run's exit code
+	stop   context.CancelFunc // cancels run's context
+	exited chan struct{}      // closed when run has returned
+	code   int                // run's exit code, set before exited is closed
 	stderr *syncBuffer
 	start  time.Time
 }
 
 // startRun runs the command with args and the file, and waits for its URL.
+// The run is stopped and waited for when the test ends, so no test leaves a
+// server running.
 func startRun(t *testing.T, args ...string) *started {
 	t.Helper()
 	file := filepath.Join(t.TempDir(), "doc.md")
 	write(t, file, "# Doc\n")
+	ctx, stop := context.WithCancel(context.Background())
 	pr, pw := io.Pipe()
-	r := &started{code: make(chan int, 1), stderr: &syncBuffer{}, start: time.Now()}
+	r := &started{stop: stop, exited: make(chan struct{}), stderr: &syncBuffer{}, start: time.Now()}
 	go func() {
-		r.code <- run(append(args, file), pw, r.stderr)
+		r.code = run(ctx, append(args, file), pw, r.stderr)
 		pw.Close()
+		close(r.exited)
 	}()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case <-r.exited:
+		case <-time.After(10 * time.Second):
+			t.Errorf("run still running 10s after its context was cancelled")
+		}
+	})
 	line := make(chan string, 1)
 	go func() {
 		s, _ := bufio.NewReader(pr).ReadString('\n')
@@ -291,8 +306,8 @@ func startRun(t *testing.T, args ...string) *started {
 	}()
 	select {
 	case r.url = <-line:
-	case c := <-r.code:
-		t.Fatalf("exited with code %d before printing the URL: %s", c, r.stderr)
+	case <-r.exited:
+		t.Fatalf("exited with code %d before printing the URL: %s", r.code, r.stderr)
 	case <-time.After(5 * time.Second):
 		t.Fatal("no URL within 5s")
 	}
@@ -337,10 +352,10 @@ func (r *started) openStream(t *testing.T) func() {
 func (r *started) exitsWithin(t *testing.T, since time.Time, min, max time.Duration) {
 	t.Helper()
 	select {
-	case c := <-r.code:
+	case <-r.exited:
 		d := time.Since(since)
-		if c != 0 {
-			t.Errorf("exit code %d, want 0; stderr: %s", c, r.stderr)
+		if r.code != 0 {
+			t.Errorf("exit code %d, want 0; stderr: %s", r.code, r.stderr)
 		}
 		if d < min || d > max {
 			t.Errorf("exited after %v, want between %v and %v", d, min, max)
@@ -357,8 +372,8 @@ func (r *started) exitsWithin(t *testing.T, since time.Time, min, max time.Durat
 func (r *started) staysUp(t *testing.T, d time.Duration) {
 	t.Helper()
 	select {
-	case c := <-r.code:
-		t.Fatalf("exited with code %d after %v, want still up; stderr: %s", c, time.Since(r.start), r.stderr)
+	case <-r.exited:
+		t.Fatalf("exited with code %d after %v, want still up; stderr: %s", r.code, time.Since(r.start), r.stderr)
 	case <-time.After(d):
 	}
 	if resp, err := http.Get(r.url); err != nil {
@@ -412,7 +427,7 @@ func TestIdleRefusesBadValues(t *testing.T) {
 	write(t, file, "# Doc\n")
 	for _, v := range []string{"-1s", "soon", "10"} {
 		var stdout, stderr bytes.Buffer
-		code := run([]string{"--idle", v, file}, &stdout, &stderr)
+		code := run(context.Background(), []string{"--idle", v, file}, &stdout, &stderr)
 		if code != 2 || !strings.Contains(stderr.String(), "usage: mdview") || !strings.Contains(stderr.String(), "--idle") {
 			t.Errorf("--idle %s: code %d, stderr %q; want code 2 and the usage with --idle", v, code, stderr.String())
 		}
@@ -453,14 +468,77 @@ func settledPollGoroutines(t *testing.T) int {
 // Not parallel: no other test may start or stop a poll while it counts.
 func TestRunStopsPollOnReturn(t *testing.T) {
 	before := settledPollGoroutines(t)
-	r := startRun(t, "--idle", "50ms")
-	if n := pollGoroutines(); n != before+1 {
+	// No idle exit, so run is surely up while it counts; the context stops
+	// it after. Both ways out of run share the deferred stop of the poll.
+	r := startRun(t, "--idle", "0")
+	// The poll goroutine may not have entered poll yet, so wait for it.
+	n := pollGoroutines()
+	for deadline := time.Now().Add(5 * time.Second); n != before+1 && time.Now().Before(deadline); n = pollGoroutines() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n != before+1 {
 		t.Fatalf("%d poll goroutines while running, want %d", n, before+1)
 	}
-	r.exitsWithin(t, r.start, 50*time.Millisecond, 2*time.Second)
+	r.stop()
+	select {
+	case <-r.exited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("run still running 3s after its context was cancelled")
+	}
+	if r.code != 0 {
+		t.Fatalf("exit code %d, want 0; stderr: %s", r.code, r.stderr)
+	}
 	if n := pollGoroutines(); n != before {
 		// Give a stray poll a moment, to tell a slow stop from a leak.
 		time.Sleep(time.Second)
 		t.Fatalf("%d poll goroutines after run returned, want %d (now %d after 1s)", n, before, pollGoroutines())
+	}
+}
+
+// settledGoroutines waits until the goroutine count is at most want, or, if
+// it never gets there, has not changed for a while, and returns it.
+func settledGoroutines(want int) int {
+	n, since := runtime.NumGoroutine(), time.Now()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		http.DefaultClient.CloseIdleConnections()
+		m := runtime.NumGoroutine()
+		if m <= want {
+			return m
+		}
+		if m != n {
+			n, since = m, time.Now()
+		} else if time.Since(since) >= time.Second {
+			break
+		}
+	}
+	return n
+}
+
+// Not parallel: no other test may start or stop goroutines while it counts.
+func TestRunStopsOnCancel(t *testing.T) {
+	before := settledGoroutines(0)
+	r := startRun(t, "--idle", "0")
+	closeStream := r.openStream(t)
+	defer closeStream()
+	addr := strings.TrimSuffix(strings.TrimPrefix(r.url, "http://"), "/")
+
+	cancelled := time.Now()
+	r.stop()
+	select {
+	case <-r.exited:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("run still running %v after its context was cancelled, with a page open", time.Since(cancelled))
+	}
+	if r.code != 0 || r.stderr.String() != "" {
+		t.Errorf("code %d, stderr %q; want 0 and nothing", r.code, r.stderr)
+	}
+	if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		c.Close()
+		t.Errorf("port %s still open after run returned", addr)
+	}
+	closeStream()
+	if n := settledGoroutines(before); n > before {
+		buf := make([]byte, 1<<20)
+		t.Fatalf("%d goroutines after run returned, want at most %d:\n%s", n, before, buf[:runtime.Stack(buf, true)])
 	}
 }

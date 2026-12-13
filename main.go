@@ -22,10 +22,13 @@ import (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(run(context.Background(), os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
+// run runs the command and returns its exit code. Cancelling ctx stops the
+// server as the idle exit does, ends open event streams, and returns 0 with
+// nothing on stderr; run leaves no goroutine or listener behind.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("mdview", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	port := flags.Int("port", 0, "port to listen on, on 127.0.0.1 (default: a free port)")
@@ -61,9 +64,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	actual := ln.Addr().(*net.TCPAddr).Port
 	s, err := newServer(file, actual)
 	if err != nil {
+		ln.Close()
 		fmt.Fprintln(stderr, "mdview:", err)
 		return 1
 	}
+	defer s.root.Close()
 	// Stop the poll when run returns, and wait for it, so that an in-process
 	// run (a test) leaves no goroutine behind.
 	done, polled := make(chan struct{}), make(chan struct{})
@@ -78,20 +83,35 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	fmt.Fprintf(stdout, "http://127.0.0.1:%d/\n", actual)
 
-	srv := &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second}
+	// Requests get ctx as their base, so cancelling it ends the event
+	// streams, which would otherwise hold Shutdown until its timeout.
+	srv := &http.Server{
+		Handler:           s,
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(ln) }()
 
+	idled := false
 	select {
 	case err := <-served:
 		fmt.Fprintln(stderr, "mdview:", err)
 		return 1
 	case <-s.watchIdle(*idle):
+		idled = true
+	case <-ctx.Done():
 	}
-	// No event stream is open, so only short requests can be in flight.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// No event stream is open (idle) or ctx has ended them (cancel), so only
+	// short requests can be in flight.
+	sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(ctx)
-	fmt.Fprintf(stderr, "mdview: no page open for %v, stopping\n", *idle)
+	if srv.Shutdown(sctx) != nil {
+		_ = srv.Close()
+	}
+	<-served
+	if idled {
+		fmt.Fprintf(stderr, "mdview: no page open for %v, stopping\n", *idle)
+	}
 	return 0
 }
