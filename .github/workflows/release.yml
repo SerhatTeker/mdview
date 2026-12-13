@@ -38,7 +38,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$TAG" --verify-tag --title "$TAG" --notes "mdview $TAG" \
+          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes \
             "dist/mdview_${TAG}_darwin_amd64.tar.gz" \
             "dist/mdview_${TAG}_darwin_arm64.tar.gz" \
             "dist/mdview_${TAG}_linux_amd64.tar.gz" \
