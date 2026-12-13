@@ -169,7 +169,7 @@ func TestRelease(t *testing.T) {
 }
 
 func TestReleaseRefusesBadVersion(t *testing.T) {
-	for _, args := range [][]string{nil, {"0.1"}, {"banana"}, {"0.1.0"}, {"v0.1"}, {"v01.0.0"}, {"v0.1.0", "v0.2.0"}} {
+	for _, args := range [][]string{nil, {"0.1"}, {"banana"}, {"0.1.0"}, {"v0.1"}, {"v01.0.0"}, {"v0.1.0", "v0.2.0"}, {"-check"}, {"-bogus", "v0.1.0"}, {"-check", "banana"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			root := fakeRepo(t)
 			if err := run(args, root, io.Discard); err == nil {
@@ -219,6 +219,99 @@ func TestReleaseRefusesMissingLicenseOnCleanTree(t *testing.T) {
 	}
 	if err := run([]string{"v0.1.0"}, root, io.Discard); err == nil {
 		t.Fatal("want an error")
+	}
+	for _, dir := range []string{"dist", "release"} {
+		if _, err := os.Stat(filepath.Join(root, dir)); !os.IsNotExist(err) {
+			t.Errorf("%s/ was written", dir)
+		}
+	}
+}
+
+// released runs a normal release in a fake repo and returns the repo with
+// dist/ removed and the release/ files it wrote.
+func released(t *testing.T) (string, map[string][]byte) {
+	t.Helper()
+	root := fakeRepo(t)
+	if err := run([]string{"v0.1.0"}, root, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "dist")); err != nil {
+		t.Fatal(err)
+	}
+	return root, readDir(t, filepath.Join(root, "release"))
+}
+
+// assertUnchanged fails unless release/ still holds want and dist/ is absent.
+func assertUnchanged(t *testing.T, root string, want map[string][]byte) {
+	t.Helper()
+	got := readDir(t, filepath.Join(root, "release"))
+	if len(got) != len(want) {
+		t.Errorf("release/ holds %d files, had %d", len(got), len(want))
+	}
+	for name, data := range want {
+		if !bytes.Equal(got[name], data) {
+			t.Errorf("release/%s changed", name)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "dist")); !os.IsNotExist(err) {
+		t.Error("dist/ was written")
+	}
+}
+
+func TestCheckPasses(t *testing.T) {
+	root, rel := released(t)
+	var out bytes.Buffer
+	if err := run([]string{"-check", "v0.1.0"}, root, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "checked") {
+		t.Errorf("output %q does not say checked", out.String())
+	}
+	dist := readDir(t, filepath.Join(root, "dist"))
+	if len(dist) != 5 {
+		t.Errorf("dist holds %d files, want 4 archives and SHA256SUMS", len(dist))
+	}
+	if !bytes.Equal(dist["SHA256SUMS"], rel["SHA256SUMS"]) {
+		t.Error("dist/SHA256SUMS differs from release/SHA256SUMS")
+	}
+	got := readDir(t, filepath.Join(root, "release"))
+	for name, data := range rel {
+		if !bytes.Equal(got[name], data) {
+			t.Errorf("release/%s changed", name)
+		}
+	}
+}
+
+func TestCheckRefusesOtherVersion(t *testing.T) {
+	root, rel := released(t)
+	err := run([]string{"-check", "v0.1.1"}, root, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "release/VERSION") {
+		t.Fatalf("want an error naming release/VERSION, got %v", err)
+	}
+	assertUnchanged(t, root, rel)
+}
+
+func TestCheckRefusesOtherSums(t *testing.T) {
+	root, rel := released(t)
+	sums := filepath.Join(root, "release", "SHA256SUMS")
+	data := bytes.Clone(rel["SHA256SUMS"])
+	data[0] ^= 1
+	if err := os.WriteFile(sums, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rel["SHA256SUMS"] = data
+	err := run([]string{"-check", "v0.1.0"}, root, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "release/SHA256SUMS") {
+		t.Fatalf("want an error naming release/SHA256SUMS, got %v", err)
+	}
+	assertUnchanged(t, root, rel)
+}
+
+func TestCheckRefusesMissingRelease(t *testing.T) {
+	root := fakeRepo(t)
+	err := run([]string{"-check", "v0.1.0"}, root, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "release/VERSION") {
+		t.Fatalf("want an error naming release/VERSION, got %v", err)
 	}
 	for _, dir := range []string{"dist", "release"} {
 		if _, err := os.Stat(filepath.Join(root, dir)); !os.IsNotExist(err) {

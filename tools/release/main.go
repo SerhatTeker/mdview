@@ -4,6 +4,12 @@
 // release/ for the nvim plugin. It uploads nothing. Run it from the repo root:
 //
 //	go run ./tools/release v0.1.0
+//
+// With -check it changes nothing in release/: it fails unless the version
+// equals release/VERSION and the built sums equal release/SHA256SUMS, and
+// only then writes dist/. CI runs it on a pushed tag before it publishes:
+//
+//	go run ./tools/release -check v0.1.0
 package main
 
 import (
@@ -13,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -49,18 +56,39 @@ func main() {
 	}
 }
 
+const usage = "usage: go run ./tools/release [-check] v<semver>, for example v0.1.0"
+
 // run builds the release for the module in root. It checks everything and
-// builds every archive before it writes to dist/ or release/.
+// builds every archive before it writes to dist/ or release/. With -check it
+// never writes release/ and writes dist/ only when the version and the sums
+// match the committed release/.
 func run(args []string, root string, out io.Writer) error {
-	if len(args) != 1 {
-		return errors.New("usage: go run ./tools/release v<semver>, for example v0.1.0")
+	fs := flag.NewFlagSet("release", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	check := fs.Bool("check", false, "")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+		return errors.New(usage)
 	}
-	version := args[0]
+	version := fs.Arg(0)
 	if !versionRE.MatchString(version) {
 		return fmt.Errorf("version %q is not v<semver>, for example v0.1.0", version)
 	}
 	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
 		return fmt.Errorf("run it from the repo root: %w", err)
+	}
+	rel := filepath.Join(root, "release")
+	var committedSums []byte
+	if *check {
+		committed, err := os.ReadFile(filepath.Join(rel, "VERSION"))
+		if err != nil {
+			return fmt.Errorf("-check needs release/VERSION: %w", err)
+		}
+		if string(committed) != version+"\n" {
+			return fmt.Errorf("version %s does not match release/VERSION %q", version, committed)
+		}
+		if committedSums, err = os.ReadFile(filepath.Join(rel, "SHA256SUMS")); err != nil {
+			return fmt.Errorf("-check needs release/SHA256SUMS: %w", err)
+		}
 	}
 	readme, err := os.ReadFile(filepath.Join(root, "README.md"))
 	if err != nil {
@@ -100,6 +128,9 @@ func run(args []string, root string, out io.Writer) error {
 		archives[fmt.Sprintf("mdview_%s_%s_%s.tar.gz", version, t.os, t.arch)] = data
 	}
 	sums := sumsFile(archives)
+	if *check && !bytes.Equal(sums, committedSums) {
+		return fmt.Errorf("built sums differ from release/SHA256SUMS\nbuilt:\n%srelease/SHA256SUMS:\n%s", sums, committedSums)
+	}
 
 	dist := filepath.Join(root, "dist")
 	if err := os.RemoveAll(dist); err != nil {
@@ -117,7 +148,10 @@ func run(args []string, root string, out io.Writer) error {
 		return err
 	}
 
-	rel := filepath.Join(root, "release")
+	if *check {
+		fmt.Fprintf(out, "release %s: checked, wrote dist/\n%s", version, sums)
+		return nil
+	}
 	if err := os.MkdirAll(rel, 0o755); err != nil {
 		return err
 	}

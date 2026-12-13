@@ -109,14 +109,23 @@ nvim --headless -u NONE -l test/mdview_test.lua
 
 ```sh
 go run ./tools/release v0.1.0
+git add release && git commit -m "Release v0.1.0"
+git tag -a v0.1.0 -m v0.1.0
+git push origin HEAD v0.1.0
 ```
 
-It builds `mdview` for darwin and linux, amd64 and arm64, and packs each with
+`tools/release` builds `mdview` for darwin and linux, amd64 and arm64, and packs each with
 this README and the LICENSE as `dist/mdview_<version>_<os>_<arch>.tar.gz`. The archives are
 reproducible: the same tree gives the same bytes. It writes their sums to
 `dist/SHA256SUMS` and copies them, with the version, to `release/`, which the
-plugin reads. It uploads nothing. To publish, commit `release/`, tag the
-version and run `gh release create <tag> dist/*`.
+plugin reads. It uploads nothing.
+
+Pushing the tag runs the [release workflow](.github/workflows/release.yml). It
+runs `go vet` and `go test`, then `go run ./tools/release -check <tag>`, which
+fails unless the tag equals `release/VERSION` and the archives it builds match
+`release/SHA256SUMS`. Then it creates the GitHub release with the four archives
+and `SHA256SUMS`. Nothing is uploaded by hand. Run the same check locally
+before you push the tag.
 
 ## License
 
