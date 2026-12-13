@@ -56,6 +56,11 @@ type server struct {
 	mu      sync.Mutex
 	version string        // the file's mtime and size when last polled
 	changed chan struct{} // closed when the version changes
+
+	streams   int           // open event streams, one per open page
+	idleGrace time.Duration // 0: never idle
+	idleGen   int           // bumped on every stream open or close
+	idle      chan struct{} // closed once no stream has been open for idleGrace
 }
 
 func newServer(file string, port int) (*server, error) {
@@ -67,7 +72,7 @@ func newServer(file string, port int) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &server{file: abs, root: root, port: strconv.Itoa(port), changed: make(chan struct{})}
+	s := &server{file: abs, root: root, port: strconv.Itoa(port), changed: make(chan struct{}), idle: make(chan struct{})}
 	s.version, _ = s.stat()
 	return s, nil
 }
@@ -104,6 +109,58 @@ func (s *server) poll(done <-chan struct{}) {
 			s.changed = make(chan struct{})
 		}
 		s.mu.Unlock()
+	}
+}
+
+// watchIdle starts the idle clock and returns a channel that is closed once
+// no event stream has been open for grace, counted from now and from the
+// last stream closing. A grace of 0 returns a channel that is never closed.
+func (s *server) watchIdle(grace time.Duration) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if grace <= 0 {
+		return make(chan struct{})
+	}
+	s.idleGrace = grace
+	if s.streams == 0 {
+		s.armIdle()
+	}
+	return s.idle
+}
+
+// armIdle starts a grace period that ends the server unless a stream opens
+// first. s.mu must be held.
+func (s *server) armIdle() {
+	s.idleGen++
+	gen := s.idleGen
+	time.AfterFunc(s.idleGrace, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if gen != s.idleGen || s.streams != 0 {
+			return
+		}
+		select {
+		case <-s.idle:
+		default:
+			close(s.idle)
+		}
+	})
+}
+
+// streamOpened and streamClosed count the open event streams.
+func (s *server) streamOpened() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.streams++
+	s.idleGen++ // cancels a running grace period
+}
+
+func (s *server) streamClosed() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.streams--
+	if s.streams == 0 && s.idleGrace > 0 {
+		s.armIdle()
 	}
 }
 
@@ -177,7 +234,10 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request) {
 
 // serveEvents sends one "reload" event when the file differs from the
 // version the page was rendered from, given as ?v=, then ends the stream.
+// While it is open the server does not stop for idleness.
 func (s *server) serveEvents(w http.ResponseWriter, r *http.Request) {
+	s.streamOpened()
+	defer s.streamClosed()
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)

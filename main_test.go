@@ -2,13 +2,18 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -238,5 +243,224 @@ func TestSaveSendsReload(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("no reload within a second of the save")
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe to write from run and read from a test.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// started is a run of the whole command on a fresh doc.md.
+type started struct {
+	url    string
+	code   chan int // gets run's exit code
+	stderr *syncBuffer
+	start  time.Time
+}
+
+// startRun runs the command with args and the file, and waits for its URL.
+func startRun(t *testing.T, args ...string) *started {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "doc.md")
+	write(t, file, "# Doc\n")
+	pr, pw := io.Pipe()
+	r := &started{code: make(chan int, 1), stderr: &syncBuffer{}, start: time.Now()}
+	go func() {
+		r.code <- run(append(args, file), pw, r.stderr)
+		pw.Close()
+	}()
+	line := make(chan string, 1)
+	go func() {
+		s, _ := bufio.NewReader(pr).ReadString('\n')
+		line <- strings.TrimSpace(s)
+		_, _ = io.Copy(io.Discard, pr)
+	}()
+	select {
+	case r.url = <-line:
+	case c := <-r.code:
+		t.Fatalf("exited with code %d before printing the URL: %s", c, r.stderr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no URL within 5s")
+	}
+	if r.url == "" {
+		t.Fatalf("no URL on stdout: %s", r.stderr)
+	}
+	return r
+}
+
+// openStream opens the page's event stream with the page's own version, as
+// a browser tab does, and returns a func that closes it.
+func (r *started) openStream(t *testing.T) func() {
+	t.Helper()
+	resp, err := http.Get(r.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	m := regexp.MustCompile(`data-version="([^"]*)"`).FindSubmatch(body)
+	if m == nil {
+		t.Fatalf("no data-version in page:\n%s", body)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.url+strings.TrimPrefix(pathEvents, "/")+"?v="+string(m[1]), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	return func() {
+		cancel()
+		resp.Body.Close()
+	}
+}
+
+// exitsWithin waits for the exit code, and fails if it is not 0 or does not
+// come between min and max after since.
+func (r *started) exitsWithin(t *testing.T, since time.Time, min, max time.Duration) {
+	t.Helper()
+	select {
+	case c := <-r.code:
+		d := time.Since(since)
+		if c != 0 {
+			t.Errorf("exit code %d, want 0; stderr: %s", c, r.stderr)
+		}
+		if d < min || d > max {
+			t.Errorf("exited after %v, want between %v and %v", d, min, max)
+		}
+		if lines := strings.Split(strings.TrimSpace(r.stderr.String()), "\n"); len(lines) != 1 || lines[0] == "" {
+			t.Errorf("stderr %q, want one line", r.stderr)
+		}
+	case <-time.After(max + time.Second):
+		t.Fatalf("still running %v after, want exit within %v", time.Since(since), max)
+	}
+}
+
+// staysUp fails if the run exits within d.
+func (r *started) staysUp(t *testing.T, d time.Duration) {
+	t.Helper()
+	select {
+	case c := <-r.code:
+		t.Fatalf("exited with code %d after %v, want still up; stderr: %s", c, time.Since(r.start), r.stderr)
+	case <-time.After(d):
+	}
+	if resp, err := http.Get(r.url); err != nil {
+		t.Fatalf("server not answering: %v", err)
+	} else {
+		resp.Body.Close()
+	}
+}
+
+// The idle tests run in parallel: each waits several graces, and run one
+// after another 200 rounds of them would pass go test's 10m default timeout.
+const grace = 300 * time.Millisecond
+
+func TestIdleExitsWithNoClient(t *testing.T) {
+	t.Parallel()
+	r := startRun(t, "--idle", grace.String())
+	r.exitsWithin(t, r.start, grace, grace+700*time.Millisecond)
+}
+
+func TestIdleStaysUpWhileStreamOpen(t *testing.T) {
+	t.Parallel()
+	r := startRun(t, "--idle", grace.String())
+	closeStream := r.openStream(t)
+	r.staysUp(t, 3*grace)
+	closeStream()
+	closed := time.Now()
+	r.exitsWithin(t, closed, grace-50*time.Millisecond, grace+700*time.Millisecond)
+}
+
+func TestIdleReconnectKeepsAlive(t *testing.T) {
+	t.Parallel()
+	r := startRun(t, "--idle", grace.String())
+	closeStream := r.openStream(t)
+	time.Sleep(grace / 2)
+	closeStream()
+	time.Sleep(grace / 3) // a page reload
+	closeStream = r.openStream(t)
+	defer closeStream()
+	r.staysUp(t, 2*grace)
+}
+
+func TestIdleZeroNeverExits(t *testing.T) {
+	t.Parallel()
+	r := startRun(t, "--idle", "0")
+	r.staysUp(t, 4*grace)
+}
+
+func TestIdleRefusesBadValues(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "doc.md")
+	write(t, file, "# Doc\n")
+	for _, v := range []string{"-1s", "soon", "10"} {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"--idle", v, file}, &stdout, &stderr)
+		if code != 2 || !strings.Contains(stderr.String(), "usage: mdview") || !strings.Contains(stderr.String(), "--idle") {
+			t.Errorf("--idle %s: code %d, stderr %q; want code 2 and the usage with --idle", v, code, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("--idle %s: stdout %q, want empty", v, stdout.String())
+		}
+	}
+}
+
+// pollGoroutines counts the goroutines running a server's poll.
+func pollGoroutines() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), "mdview.(*server).poll(")
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+// settledPollGoroutines waits until the count of poll goroutines has not
+// changed for a while, as polls of earlier tests may still be stopping.
+func settledPollGoroutines(t *testing.T) int {
+	t.Helper()
+	n, since := pollGoroutines(), time.Now()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if m := pollGoroutines(); m != n {
+			n, since = m, time.Now()
+		} else if time.Since(since) >= 500*time.Millisecond {
+			return n
+		}
+	}
+	t.Fatalf("poll goroutines did not settle, last count %d", n)
+	return 0
+}
+
+// Not parallel: no other test may start or stop a poll while it counts.
+func TestRunStopsPollOnReturn(t *testing.T) {
+	before := settledPollGoroutines(t)
+	r := startRun(t, "--idle", "50ms")
+	if n := pollGoroutines(); n != before+1 {
+		t.Fatalf("%d poll goroutines while running, want %d", n, before+1)
+	}
+	r.exitsWithin(t, r.start, 50*time.Millisecond, 2*time.Second)
+	if n := pollGoroutines(); n != before {
+		// Give a stray poll a moment, to tell a slow stop from a leak.
+		time.Sleep(time.Second)
+		t.Fatalf("%d poll goroutines after run returned, want %d (now %d after 1s)", n, before, pollGoroutines())
 	}
 }

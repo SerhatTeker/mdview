@@ -9,6 +9,10 @@ local nvim = vim.v.progpath
 local SYS_PATH = "/usr/bin:/bin" -- curl, tar, shasum; no mdview, no go
 local URL = "http://127.0.0.1:4321/"
 local VERSION = "v0.0.1"
+-- How long any wait in a case may take. A wait ends as soon as its condition
+-- holds, so this only bounds a run that would fail anyway. It is long because
+-- a loaded machine can slow a download or a process exit by many seconds.
+local WAIT = 60000
 
 local failed = 0
 
@@ -43,6 +47,19 @@ local function alive(pid)
   return vim.uv.kill(pid, 0) == 0
 end
 
+-- Waits until each pid has exited, and returns whether they all have.
+local function gone(...)
+  local list = { ... }
+  return vim.wait(WAIT, function()
+    for _, pid in ipairs(list) do
+      if alive(pid) then
+        return false
+      end
+    end
+    return true
+  end, 20)
+end
+
 local function free_port()
   local tcp = vim.uv.new_tcp()
   tcp:bind("127.0.0.1", 0)
@@ -58,6 +75,29 @@ write(stub_dir .. "/mdview", {
   'echo "pid=$$ args=$*" >> "$MDVIEW_LOG"',
   "echo " .. URL,
   "exec sleep 600",
+}, "755")
+
+-- A stub server that stops by itself with code 0, as on an idle exit. Its URL
+-- names its pid, so a new server has a new URL.
+local idle_dir = tmp .. "/stubs-idle"
+write(idle_dir .. "/mdview", {
+  "#!/bin/sh",
+  'echo "pid=$$ args=$*" >> "$MDVIEW_LOG"',
+  "echo " .. URL .. "?pid=$$",
+  "sleep 1",
+  "echo 'mdview: no page open for 1s, stopping' >&2",
+  "exit 0",
+}, "755")
+
+-- A stub server that fails with code 3 and a line on stderr.
+local fail_dir = tmp .. "/stubs-fail"
+write(fail_dir .. "/mdview", {
+  "#!/bin/sh",
+  'echo "pid=$$ args=$*" >> "$MDVIEW_LOG"',
+  "echo " .. URL,
+  "sleep 1",
+  "echo boom >&2",
+  "exit 3",
 }, "755")
 
 -- The stub go: logs its args and "builds" the stub into -o.
@@ -92,7 +132,7 @@ f:close()
 local function serve(dir)
   local port = free_port()
   local proc = vim.system({ "python3", "-m", "http.server", "-b", "127.0.0.1", "-d", dir, tostring(port) })
-  vim.wait(5000, function()
+  vim.wait(WAIT, function()
     return vim.system({ "curl", "-s", "-o", "/dev/null", "http://127.0.0.1:" .. port .. "/" }):wait().code == 0
   end, 50)
   return "http://127.0.0.1:" .. port, proc
@@ -122,9 +162,9 @@ local function run_case(opts)
     "local log = {}",
     "local function out() vim.fn.writefile(log, " .. vim.inspect(dir .. "/messages") .. ") end",
     "vim.ui.open = function(u) table.insert(log, 'open ' .. u) out() return nil, nil end",
-    "vim.notify = function(m) table.insert(log, 'notify ' .. m) out() end",
+    "vim.notify = function(m, l) table.insert(log, 'notify ' .. m .. ' level=' .. tostring(l)) out() end",
     "local function opens() local c = 0 for _, l in ipairs(log) do if l:match('^open') then c = c + 1 end end return c end",
-    "local function wait(cond) vim.wait(10000, cond, 20) end",
+    "local function wait(cond) vim.wait(" .. WAIT .. ", cond, 20) end",
     "vim.cmd.cd(" .. vim.inspect(dir) .. ")",
     opts.setup and ("require('mdview').setup(" .. vim.inspect(opts.setup) .. ")") or "",
     opts.body,
@@ -144,7 +184,7 @@ local function run_case(opts)
       clear_env = true,
       text = true,
     })
-    :wait(30000)
+    :wait(3 * WAIT)
   if res.code ~= 0 then
     print(res.stdout, res.stderr)
   end
@@ -170,15 +210,96 @@ do -- :MDView starts one server, opens the URL, and a second call reuses it
       wait(function() return opens() == 1 end)
       vim.cmd("MDView")
       wait(function() return opens() == 2 end)
-      vim.fn.writefile({ "opens=" .. opens() }, "result")
+      local pid = tonumber(vim.fn.readfile(vim.env.MDVIEW_LOG)[1]:match("pid=(%d+)"))
+      vim.fn.writefile({ "opens=" .. opens(), vim.uv.kill(pid, 0) == 0 and "alive" or "dead" }, "result")
     ]],
   })
   local p = pids(dir)
   check("one server for two :MDView", #p == 1, vim.inspect(p))
+  check("second :MDView keeps the server running", read(dir .. "/result")[2] == "alive")
   local arg = (read(dir .. "/mdview.log")[1] or ""):match("args=(.*)$") or ""
   check("server gets the file path", vim.fn.resolve(arg) == vim.fn.resolve(dir .. "/a.md"), arg)
   check("URL opened twice", read(dir .. "/result")[1] == "opens=2", msgs)
-  check("quit stops it", p[1] and not alive(p[1]))
+  check("quit stops it", p[1] and gone(p[1]))
+end
+
+do -- :MDViewStop stops the buffer's server and the next :MDView starts a new one
+  local _, dir, msgs = run_case({
+    path = stub_path,
+    body = [[
+      vim.cmd.edit("a.md")
+      vim.cmd("MDView")
+      wait(function() return opens() == 1 end)
+      local pid = tonumber(vim.fn.readfile(vim.env.MDVIEW_LOG)[1]:match("pid=(%d+)"))
+      vim.cmd("MDViewStop")
+      wait(function() return vim.uv.kill(pid, 0) ~= 0 end)
+      local stopped = vim.uv.kill(pid, 0) ~= 0
+      vim.wait(200)
+      vim.cmd("MDView")
+      wait(function() return opens() == 2 end)
+      vim.fn.writefile({ stopped and "dead" or "alive" }, "result")
+    ]],
+  })
+  local p = pids(dir)
+  check(":MDViewStop kills the server", read(dir .. "/result")[1] == "dead", msgs)
+  check(":MDViewStop shows nothing", msgs:match("notify") == nil, msgs)
+  check(":MDView after :MDViewStop starts a new server", #p == 2 and p[1] ~= p[2], vim.inspect(p))
+end
+
+do -- :MDViewStop with no server says so as info
+  local _, dir, msgs = run_case({
+    path = stub_path,
+    body = [[
+      vim.cmd.edit("a.md")
+      vim.cmd("MDViewStop")
+    ]],
+  })
+  check(
+    ":MDViewStop with no server is info",
+    msgs == "notify mdview: no server for this buffer level=" .. vim.log.levels.INFO,
+    msgs
+  )
+  check(":MDViewStop with no server starts nothing", #pids(dir) == 0)
+end
+
+do -- a server that exits 0 by itself is cleared with no error
+  local _, dir, msgs = run_case({
+    path = idle_dir .. ":" .. SYS_PATH,
+    body = [[
+      vim.cmd.edit("a.md")
+      vim.cmd("MDView")
+      wait(function() return opens() == 1 end)
+      local pid = tonumber(vim.fn.readfile(vim.env.MDVIEW_LOG)[1]:match("pid=(%d+)"))
+      wait(function() return vim.uv.kill(pid, 0) ~= 0 end)
+      vim.wait(300)
+      vim.cmd("MDView")
+      wait(function() return opens() == 2 end)
+    ]],
+  })
+  local p = pids(dir)
+  check("exit 0 shows no error", msgs:match("notify") == nil, msgs)
+  check("exit 0 then :MDView starts a new server", #p == 2 and p[1] ~= p[2], vim.inspect(p))
+  check(
+    "exit 0 then :MDView opens the new URL",
+    p[2] ~= nil and msgs:match("open " .. vim.pesc(URL .. "?pid=" .. tostring(p[2]))) ~= nil,
+    msgs
+  )
+end
+
+do -- a server that fails still shows the error with its stderr
+  local _, _, msgs = run_case({
+    path = fail_dir .. ":" .. SYS_PATH,
+    body = [[
+      vim.cmd.edit("a.md")
+      vim.cmd("MDView")
+      wait(function() return log[#log] and log[#log]:match("^notify") end)
+    ]],
+  })
+  check(
+    "non-zero exit shows the error",
+    msgs:match(vim.pesc("notify mdview: server exited with code 3: boom level=" .. vim.log.levels.ERROR)) ~= nil,
+    msgs
+  )
 end
 
 do -- a non-markdown buffer gives an error and starts nothing
@@ -225,10 +346,7 @@ do -- quitting nvim stops every server
   })
   local p = pids(dir)
   check("two servers started", #p == 2, vim.inspect(p))
-  vim.wait(2000, function()
-    return not (p[1] and alive(p[1])) and not (p[2] and alive(p[2]))
-  end, 20)
-  check("qa stops both", #p == 2 and not alive(p[1]) and not alive(p[2]))
+  check("qa stops both", #p == 2 and gone(p[1], p[2]))
 end
 
 do -- no binary, no release, no go: the error names the build line

@@ -26,27 +26,42 @@ The plugin needs `curl`, `tar` and `shasum` or `sha256sum` for the download.
 ## Use it on its own
 
 ```sh
-mdview [--port N] notes.md
+mdview [--port N] [--idle D] notes.md
 ```
 
 The first line on stdout is the URL. Without `--port` it picks a free port.
+
+The server stops by itself when no page has been open for the `--idle` grace
+period, 60s by default (a Go duration such as `30s` or `2m`; `0` never stops).
+A page reload or a tab closed for a moment does not stop it. It then writes
+one line to stderr and exits 0.
 
 ## Neovim
 
 With [lazy.nvim](https://github.com/folke/lazy.nvim):
 
 ```lua
-{
-  "SerhatTeker/mdview", -- or: dir = "~/code/mdview"
-  build = "go build -o bin/mdview .", -- drop it to use the prebuilt download
-  cmd = "MDView", -- or: ft = "markdown"
-}
+{ "SerhatTeker/mdview" }
 ```
+
+The first `:MDView` downloads the release binary, or builds it with Go if the
+download fails. Optional, neither is needed: add
+`build = "go build -o bin/mdview ."` to always build from source, or
+`dir = "~/code/mdview"` for a local checkout.
 
 In a markdown buffer, run `:MDView`. It starts the server on the buffer's file
 and opens the page in your browser. Run it again to open the page again; it
-keeps one server per buffer. The server stops when you wipe the buffer or quit
-Neovim. There are no keymaps; map the command yourself if you want one.
+keeps one server per buffer, and `:MDView` on a running server only opens the
+page again.
+
+The server stops in any of these ways:
+
+- `:MDViewStop` stops the current buffer's server.
+- The idle shutdown: when no page has been open for 60s (`--idle`), the server
+  exits by itself, with no error in Neovim. The next `:MDView` starts a new one.
+- Wiping the buffer or quitting Neovim.
+
+There are no keymaps; map the commands yourself if you want them.
 
 To download from somewhere else (a mirror, or a local server for testing):
 
