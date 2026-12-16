@@ -129,6 +129,24 @@ f = assert(io.open(bad, "wb"))
 f:write(bytes:sub(1, -2) .. string.char((bytes:byte(-1) + 1) % 256))
 f:close()
 
+-- The stub curl: sends the default release_url to $FIXTURE_URL, so build.lua,
+-- which always uses the default, downloads from a fixture server.
+local curl_dir = tmp .. "/curl"
+write(curl_dir .. "/curl", {
+  "#!/bin/sh",
+  "for a; do",
+  "  shift",
+  '  case "$a" in https://github.com/SerhatTeker/mdview/releases/*)',
+  '    a="$FIXTURE_URL${a#https://github.com/SerhatTeker/mdview/releases}" ;;',
+  "  esac",
+  '  set -- "$@" "$a"',
+  "done",
+  'exec /usr/bin/curl "$@"',
+}, "755")
+
+-- An old binary, as left by an earlier version of the plugin.
+local OLD = { "#!/bin/sh", "echo old" }
+
 local function serve(dir)
   local port = free_port()
   local proc = vim.system({ "python3", "-m", "http.server", "-b", "127.0.0.1", "-d", dir, tostring(port) })
@@ -147,6 +165,12 @@ local function run_case(opts)
   local root = dir .. "/plugin-root"
   vim.fn.mkdir(root, "p")
   sh({ "cp", "-R", repo .. "/lua", repo .. "/plugin", root })
+  if opts.build then
+    sh({ "cp", repo .. "/build.lua", root })
+  end
+  if opts.old_bin then
+    write(root .. "/bin/mdview", opts.old_bin == true and OLD or opts.old_bin, "755")
+  end
   if opts.release then
     write(root .. "/release/VERSION", VERSION)
     write(root .. "/release/SHA256SUMS", sum .. "  " .. archive)
@@ -180,6 +204,7 @@ local function run_case(opts)
         HOME = dir,
         MDVIEW_LOG = dir .. "/mdview.log",
         GO_LOG = dir .. "/go.log",
+        FIXTURE_URL = opts.fixture_url,
       },
       clear_env = true,
       text = true,
@@ -428,6 +453,145 @@ do -- the server is down and no go: the error names both ways
     msgs
   )
   check("neither way starts nothing", #pids(dir) == 0)
+end
+
+-- Runs build.lua in a case dir: with how = "standalone" as
+-- `nvim --headless -l <root>/build.lua`, from the case dir and not the plugin
+-- root; with how = "lazy" the way lazy.nvim does, loadfile'd and called from
+-- inside a coroutine that a scheduled step resumes.
+-- Returns the plugin root, the case dir, the exit code and the output.
+local function run_build(opts)
+  local root, dir = run_case({ release = true, build = true, old_bin = true, body = "" })
+  local file = root .. "/build.lua"
+  local cmd = { nvim, "--headless", "-u", "NONE", "-l", file }
+  if opts.how == "lazy" then
+    local script = dir .. "/lazy.lua"
+    write(script, {
+      "local chunk = assert(loadfile(" .. vim.inspect(file) .. "))",
+      "local done, ok, err",
+      "local co = coroutine.create(function() ok, err = pcall(chunk) done = true end)",
+      "local function step() coroutine.resume(co) if not done then vim.schedule(step) end end",
+      "vim.schedule(step)",
+      "vim.wait(" .. WAIT .. ", function() return done end, 20)",
+      "if not ok then io.stderr:write(tostring(err)) os.exit(1) end",
+    })
+    cmd = { nvim, "--headless", "-u", "NONE", "-l", script }
+  end
+  local res = vim
+    .system(cmd, {
+      cwd = dir,
+      env = { PATH = opts.path, HOME = dir, GO_LOG = dir .. "/go.log", FIXTURE_URL = opts.fixture_url },
+      clear_env = true,
+      text = true,
+    })
+    :wait(3 * WAIT)
+  return root, dir, res.code, (res.stdout or "") .. (res.stderr or "")
+end
+
+local stub_bytes = table.concat(read(stub_dir .. "/mdview"), "\n")
+
+for _, how in ipairs({ "standalone", "lazy" }) do -- an old bin/mdview is replaced
+  local url, server = serve(tmp .. "/srv-good")
+  local root, dir, code, out = run_build({
+    how = how,
+    path = curl_dir .. ":" .. go_dir .. ":" .. SYS_PATH,
+    fixture_url = url,
+  })
+  server:kill("sigterm")
+  local got = table.concat(read(root .. "/bin/mdview"), "\n")
+  check("an old bin/mdview is replaced (" .. how .. ")", code == 0 and got == stub_bytes, out)
+  check("build.lua install is executable (" .. how .. ")", vim.fn.executable(root .. "/bin/mdview") == 1)
+  check("build.lua downloads, no go build (" .. how .. ")", #read(dir .. "/go.log") == 0)
+  check("build.lua leaves no temp files (" .. how .. ")", vim.fn.isdirectory(root .. "/bin/.download") == 0)
+end
+
+do -- build.lua: download fails and go is on PATH, go build runs
+  local down = "http://127.0.0.1:" .. free_port()
+  local root, dir, code, out = run_build({
+    how = "standalone",
+    path = curl_dir .. ":" .. go_dir .. ":" .. SYS_PATH,
+    fixture_url = down,
+  })
+  local got = table.concat(read(root .. "/bin/mdview"), "\n")
+  check("build.lua falls back to go build", code == 0 and read(dir .. "/go.log")[1] == "build -o bin/mdview .", out)
+  check("build.lua installs the built binary", got == stub_bytes, got)
+end
+
+do -- build.lua: a checksum mismatch errors, deletes bin/mdview, no go build
+  local url, server = serve(tmp .. "/srv-bad")
+  local root, dir, code, out = run_build({
+    how = "standalone",
+    path = curl_dir .. ":" .. go_dir .. ":" .. SYS_PATH,
+    fixture_url = url,
+  })
+  server:kill("sigterm")
+  check("build.lua mismatch errors", code ~= 0 and out:match("checksum did not match") ~= nil, out)
+  check("build.lua mismatch leaves no bin/mdview", #vim.fn.glob(root .. "/bin/**", true, true) == 0)
+  check("build.lua mismatch runs no go build", #read(dir .. "/go.log") == 0)
+end
+
+do -- build.lua: download fails and no go, then :MDView still gets a binary
+  local down = "http://127.0.0.1:" .. free_port()
+  local root, _, code, out = run_build({
+    how = "standalone",
+    path = curl_dir .. ":" .. SYS_PATH,
+    fixture_url = down,
+  })
+  check(
+    "build.lua with no way errors",
+    code ~= 0
+      and out:match("Failed to connect to 127%.0%.0%.1 port " .. down:match("%d+$")) ~= nil
+      and out:match("go is not on PATH") ~= nil,
+    out
+  )
+  check("build.lua with no way leaves no bin/mdview", vim.fn.filereadable(root .. "/bin/mdview") == 0)
+
+  -- The next :MDView, on that same plugin root, downloads through find().
+  local url, server = serve(tmp .. "/srv-good")
+  local dir = vim.fn.fnamemodify(root, ":h")
+  write(dir .. "/next.lua", {
+    "vim.opt.rtp:prepend(" .. vim.inspect(root) .. ")",
+    "vim.cmd.runtime('plugin/mdview.lua')",
+    "local log = {}",
+    "vim.ui.open = function(u) table.insert(log, 'open ' .. u) return nil, nil end",
+    "vim.notify = function(m) table.insert(log, 'notify ' .. m) end",
+    "require('mdview').setup({ release_url = " .. vim.inspect(url) .. " })",
+    "vim.cmd.edit(" .. vim.inspect(dir .. "/a.md") .. ")",
+    "vim.cmd('MDView')",
+    "vim.wait(" .. WAIT .. ", function() return log[#log] and log[#log]:match('^open') end, 20)",
+    "vim.fn.writefile(log, " .. vim.inspect(dir .. "/next-messages") .. ")",
+    "vim.cmd('qa!')",
+  })
+  vim
+    .system({ nvim, "--headless", "-u", "NONE", "-S", dir .. "/next.lua" }, {
+      cwd = dir,
+      env = { PATH = SYS_PATH, HOME = dir, MDVIEW_LOG = dir .. "/mdview.log" },
+      clear_env = true,
+      text = true,
+    })
+    :wait(3 * WAIT)
+  server:kill("sigterm")
+  local msgs = table.concat(read(dir .. "/next-messages"), "\n")
+  check("next :MDView downloads through find()", msgs:match("downloading " .. vim.pesc(url)) ~= nil, msgs)
+  check("next :MDView runs it", msgs:match("open " .. vim.pesc(URL)) ~= nil, msgs)
+  check("next :MDView installs bin/mdview", vim.fn.executable(root .. "/bin/mdview") == 1)
+end
+
+do -- find() with an existing bin/mdview returns it with no download
+  local down = "http://127.0.0.1:" .. free_port()
+  local root, dir, msgs = run_case({
+    release = true,
+    setup = { release_url = down },
+    body = [[
+      vim.cmd.edit("a.md")
+      vim.cmd("MDView")
+      wait(function() return opens() == 1 end)
+    ]],
+    old_bin = { "#!/bin/sh", 'echo "pid=$$ args=$*" >> "$MDVIEW_LOG"', "echo old-url", "exec sleep 600" },
+  })
+  check("existing bin/mdview runs", #pids(dir) == 1 and msgs:match("open old%-url") ~= nil, msgs)
+  check("existing bin/mdview, no download", msgs:match("downloading") == nil, msgs)
+  check("existing bin/mdview kept", read(root .. "/bin/mdview")[3] == "echo old-url")
 end
 
 vim.fn.delete(tmp, "rf")

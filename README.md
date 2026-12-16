@@ -13,13 +13,15 @@ Build it with Go:
 go build -o bin/mdview .
 ```
 
-Or let the plugin fetch it. When there is no `bin/mdview` and no `mdview` on
-your `PATH`, `:MDView` downloads the prebuilt archive for your OS and arch
-(darwin or linux, amd64 or arm64) for the version in `release/VERSION`. It checks
-the archive's sha256 against `release/SHA256SUMS`, which is committed in this
-repo, never fetched from the server. If the sum does not match, the archive is
-deleted and nothing runs. If the download fails and Go is installed, the plugin
-runs `go build -o bin/mdview .` instead.
+Or let the plugin fetch it. On every install and update, the plugin's
+`build.lua` deletes `bin/mdview` and downloads the prebuilt archive for your OS
+and arch (darwin or linux, amd64 or arm64) for the version in `release/VERSION`.
+It checks the archive's sha256 against `release/SHA256SUMS`, which is committed
+in this repo, never fetched from the server. If the sum does not match, the
+archive is deleted, the build fails and there is no `bin/mdview`. If the
+download fails and Go is installed, it runs `go build -o bin/mdview .` instead.
+When there is still no `bin/mdview` and no `mdview` on your `PATH`, `:MDView`
+tries the same download, then the same build.
 
 The plugin needs `curl`, `tar` and `shasum` or `sha256sum` for the download.
 
@@ -64,10 +66,26 @@ With [lazy.nvim](https://github.com/folke/lazy.nvim):
 { "SerhatTeker/mdview" }
 ```
 
-The first `:MDView` downloads the release binary, or builds it with Go if the
-download fails. Optional, neither is needed: add
-`build = "go build -o bin/mdview ."` to always build from source, or
-`dir = "~/code/mdview"` for a local checkout.
+lazy.nvim runs the plugin's `build.lua` after every install and update, so
+`bin/mdview` is always the release binary for the checked-out version (or one
+built with Go if the download fails). To always build from source instead, add
+`build = "go build -o bin/mdview ."`. For a local checkout, add
+`dir = "~/code/mdview"`.
+
+Other plugin managers do not run `build.lua`, so add the step yourself. With
+vim-plug:
+
+```vim
+Plug 'SerhatTeker/mdview', { 'do': 'nvim --headless -l build.lua' }
+```
+
+With packer:
+
+```lua
+use({ "SerhatTeker/mdview", run = "nvim --headless -l build.lua" })
+```
+
+Either can run `go build -o bin/mdview .` instead to build from source.
 
 In a markdown buffer, run `:MDView`. It starts the server on the buffer's file
 and opens the page in your browser. Run it again to open the page again; it
