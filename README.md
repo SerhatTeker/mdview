@@ -26,7 +26,7 @@ The plugin needs `curl`, `tar` and `shasum` or `sha256sum` for the download.
 ## Use it on its own
 
 ```sh
-mdview [--port N] [--idle D] notes.md
+mdview [--port N] [--idle D] [--no-toc] notes.md
 ```
 
 The first line on stdout is the URL. Without `--port` it picks a free port.
@@ -35,6 +35,26 @@ The server stops by itself when no page has been open for the `--idle` grace
 period, 60s by default (a Go duration such as `30s` or `2m`; `0` never stops).
 A page reload or a tab closed for a moment does not stop it. It then writes
 one line to stderr and exits 0.
+
+## Table of contents
+
+On a window 1360px wide or more, a table of contents sits right of the text.
+It lists the page's h1 to h3 headings, nested by level, and highlights the
+section you are reading as you scroll. A page with fewer than 2 headings has
+none. It is on by default.
+
+The `TOC` switch in the top-right corner, or the `t` key, hides and shows it;
+the text re-centers. `t` does nothing with Ctrl, Alt or Meta held, or while
+you type in a field. The choice holds when a save reloads the page, for as
+long as the tab is open. On narrower windows, and when printing, neither the
+table of contents nor the switch shows.
+
+To start with it hidden, pass `--no-toc`, or set `MDVIEW_TOC=0` (or `false`).
+`MDVIEW_TOC=1` (or `true`), or leaving it unset, starts with it shown; any
+other value prints the usage and exits 2. The flag wins over the variable:
+`MDVIEW_TOC=1 mdview --no-toc notes.md` starts with it hidden. The switch and
+`t` still show and hide it on the page. The Neovim plugin passes the variable
+through, so set it in the shell that starts Neovim.
 
 ## Neovim
 

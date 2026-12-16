@@ -7,11 +7,13 @@
 <title>{{.Title}}</title>
 <link rel="stylesheet" href="/_mdview/style.css">
 <script src="/_mdview/mermaid.min.js" defer></script>
-<script src="/_mdview/app.js" defer></script>
 </head>
-<body data-version="{{.Version}}">
+<body data-version="{{.Version}}" data-toc="{{.TOC}}">
+<label class="toc-switch" title="Show the table of contents (t)"><input type="checkbox" id="toc-switch"> TOC <kbd>t</kbd></label>
 <main>
 {{.Body}}
 </main>
+<nav class="toc" aria-label="Table of contents"><h2>Contents</h2><ul id="toc-list"></ul></nav>
+<script src="/_mdview/app.js"></script>
 </body>
 </html>

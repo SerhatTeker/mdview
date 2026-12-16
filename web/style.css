@@ -7,17 +7,26 @@
   --code-bg: #f6f8fa;
   --link: #0969da;
   --row-alt: #f6f8fa;
+  --active-bg: #ddf4ff;
+  --col: 980px;
+  --pad: 1.5rem;
+  --toc: 260px;
+  --gap: 40px;
 }
 
+/* Dark mode is GitHub's Dark Dimmed palette, gray rather than near-black.
+   Each value is the token named beside it in @primer/primitives 7.17.1,
+   dist/json/colors/dark_dimmed.json. */
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0d1117;
-    --fg: #e6edf3;
-    --muted: #9198a1;
-    --border: #3d444d;
-    --code-bg: #151b23;
-    --link: #4493f8;
-    --row-alt: #151b23;
+    --bg: #22272e; /* canvas.default */
+    --fg: #adbac7; /* fg.default */
+    --muted: #768390; /* fg.muted */
+    --border: #444c56; /* border.default */
+    --code-bg: #2d333b; /* canvas.subtle */
+    --link: #539bf5; /* accent.fg */
+    --row-alt: #2d333b; /* canvas.subtle */
+    --active-bg: rgba(65, 132, 228, 0.1); /* accent.subtle */
   }
 }
 
@@ -36,10 +45,144 @@ body {
 }
 
 main {
-  max-width: 46rem;
+  max-width: calc(var(--col) + 2 * var(--pad));
   margin: 0 auto;
-  padding: 3rem 1.5rem 6rem;
+  padding: 3rem var(--pad) 6rem;
   overflow-wrap: break-word;
+}
+
+/* The table of contents sits right of the text column when the window fits
+   both, 1360px and up. Narrower, neither it nor its switch shows. app.js adds
+   has-toc when the page has 2 headings or more, and toc-on while it is shown. */
+nav.toc,
+.toc-switch {
+  display: none;
+}
+
+@media (min-width: 1360px) {
+  body.has-toc .toc-switch {
+    display: flex;
+  }
+
+  body.has-toc.toc-on {
+    display: grid;
+    grid-template-columns: minmax(0, calc(var(--col) + 2 * var(--pad))) var(--toc);
+    column-gap: calc(var(--gap) - var(--pad));
+    justify-content: center;
+    align-items: start;
+  }
+
+  body.has-toc.toc-on nav.toc {
+    display: block;
+  }
+}
+
+nav.toc {
+  position: sticky;
+  top: 1rem;
+  margin-top: 3rem;
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
+  font-size: 14px;
+  line-height: 1.4;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px 8px;
+  background: var(--bg);
+}
+
+nav.toc h2 {
+  font-size: 13px;
+  margin: 0 8px 8px;
+  padding: 0;
+  border: 0;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+nav.toc ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+nav.toc ul ul {
+  padding-left: 12px;
+}
+
+nav.toc a {
+  display: block;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border-left: 2px solid transparent;
+  color: var(--fg);
+  text-decoration: none;
+}
+
+nav.toc a:hover {
+  background: var(--code-bg);
+}
+
+nav.toc a.active {
+  color: var(--link);
+  background: var(--active-bg);
+  border-left-color: var(--link);
+  font-weight: 600;
+}
+
+.toc-switch {
+  position: fixed;
+  top: 10px;
+  right: 14px;
+  z-index: 10;
+  gap: 6px;
+  align-items: center;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.toc-switch input {
+  margin: 0;
+}
+
+.toc-switch kbd {
+  font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0 4px;
+}
+
+@media print {
+  nav.toc,
+  .toc-switch {
+    display: none !important;
+  }
+
+  body {
+    display: block !important;
+  }
+}
+
+@media (max-width: 600px) {
+  :root {
+    --pad: 1rem;
+  }
+
+  main {
+    padding-top: 1.5rem;
+  }
+
+  th, td {
+    min-width: 9em;
+  }
 }
 
 h1, h2, h3, h4, h5, h6 {
@@ -110,8 +253,14 @@ pre.mermaid {
   text-align: center;
 }
 
+pre.mermaid svg {
+  max-width: 100%;
+}
+
 table {
   display: block;
+  width: max-content;
+  max-width: 100%;
   overflow-x: auto;
   border-collapse: collapse;
 }
@@ -119,6 +268,11 @@ table {
 th, td {
   padding: 0.4em 0.9em;
   border: 1px solid var(--border);
+  vertical-align: top;
+}
+
+th code, td code {
+  white-space: nowrap;
 }
 
 tr:nth-child(2n) {

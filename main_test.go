@@ -70,7 +70,7 @@ func newTestServer(t *testing.T) (*server, *httptest.Server, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := newServer(filepath.Join(dir, "doc.md"), ln.Addr().(*net.TCPAddr).Port)
+	s, err := newServer(filepath.Join(dir, "doc.md"), ln.Addr().(*net.TCPAddr).Port, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -540,5 +540,315 @@ func TestRunStopsOnCancel(t *testing.T) {
 	if n := settledGoroutines(before); n > before {
 		buf := make([]byte, 1<<20)
 		t.Fatalf("%d goroutines after run returned, want at most %d:\n%s", n, before, buf[:runtime.Stack(buf, true)])
+	}
+}
+
+// cssRules parses the served stylesheet into declarations keyed by
+// "<media query>|<selector>", the media query empty outside @media.
+func cssRules(t *testing.T, css string) map[string]map[string]string {
+	t.Helper()
+	rules := map[string]map[string]string{}
+	var walk func(src, media string)
+	walk = func(src, media string) {
+		for {
+			open := strings.IndexByte(src, '{')
+			if open < 0 {
+				return
+			}
+			head := strings.TrimSpace(src[:open])
+			depth, end := 0, -1
+			for i := open; i < len(src) && end < 0; i++ {
+				switch src[i] {
+				case '{':
+					depth++
+				case '}':
+					if depth--; depth == 0 {
+						end = i
+					}
+				}
+			}
+			if end < 0 {
+				t.Fatalf("unbalanced braces after %q", head)
+			}
+			body := src[open+1 : end]
+			src = src[end+1:]
+			if strings.HasPrefix(head, "@media") {
+				walk(body, strings.TrimSpace(strings.TrimPrefix(head, "@media")))
+				continue
+			}
+			decls := map[string]string{}
+			for _, d := range strings.Split(body, ";") {
+				if k, v, ok := strings.Cut(d, ":"); ok {
+					decls[strings.TrimSpace(k)] = strings.TrimSpace(v)
+				}
+			}
+			for _, sel := range strings.Split(head, ",") {
+				key := media + "|" + strings.TrimSpace(sel)
+				if rules[key] == nil {
+					rules[key] = map[string]string{}
+				}
+				for k, v := range decls {
+					rules[key][k] = v
+				}
+			}
+		}
+	}
+	walk(regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(css, ""), "")
+	return rules
+}
+
+func TestStyleColumnAndTables(t *testing.T) {
+	_, ts, _ := newTestServer(t)
+	resp := get(t, ts, pathStyle)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := cssRules(t, string(body))
+	const phone = "(max-width: 600px)"
+	for _, c := range []struct{ media, sel, prop, want string }{
+		// The text column is GitHub's README width, 980px, inside side padding.
+		{"", ":root", "--col", "980px"},
+		{"", "main", "max-width", "calc(var(--col) + 2 * var(--pad))"},
+		{"", "main", "padding", "3rem var(--pad) 6rem"},
+		{"", "main", "margin", "0 auto"},
+		// A table is as wide as its content up to the column, then scrolls in it.
+		{"", "table", "display", "block"},
+		{"", "table", "width", "max-content"},
+		{"", "table", "max-width", "100%"},
+		{"", "table", "overflow-x", "auto"},
+		// Code, images and mermaid stay in the column.
+		{"", "pre", "overflow-x", "auto"},
+		{"", "img", "max-width", "100%"},
+		{"", "pre.mermaid svg", "max-width", "100%"},
+		// Phone: smaller padding, cells keep a width so tables scroll.
+		{phone, ":root", "--pad", "1rem"},
+		{phone, "th", "min-width", "9em"},
+		{phone, "td", "min-width", "9em"},
+	} {
+		if got := rules[c.media+"|"+c.sel][c.prop]; got != c.want {
+			t.Errorf("@media %q %s { %s } = %q, want %q", c.media, c.sel, c.prop, got, c.want)
+		}
+	}
+	// The body font is unchanged.
+	if got, want := rules["|body"]["font"], `17px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif`; got != want {
+		t.Errorf("body font = %q, want %q", got, want)
+	}
+	for key, decls := range rules {
+		if _, ok := decls["font-size"]; ok && strings.HasSuffix(key, "|body") {
+			t.Errorf("%s sets font-size %q; the body font is unchanged", key, decls["font-size"])
+		}
+	}
+}
+
+func TestPageHasTOCAndSwitch(t *testing.T) {
+	_, ts, _ := newTestServer(t)
+	resp := get(t, ts, pathPage)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := string(body)
+	for _, want := range []string{
+		`<nav class="toc" aria-label="Table of contents">`,
+		`<ul id="toc-list"></ul>`,
+		`<label class="toc-switch" title="Show the table of contents (t)"><input type="checkbox" id="toc-switch"> TOC <kbd>t</kbd></label>`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("page lacks %s:\n%s", want, page)
+		}
+	}
+	// app.js runs after main and the nav are parsed, before the first paint,
+	// so it is a plain script at the end of the body.
+	main, nav, app := strings.Index(page, "<main>"), strings.Index(page, `<nav class="toc"`), strings.Index(page, `<script src="`+pathApp+`"></script>`)
+	if main < 0 || nav < main || app < nav || app > strings.Index(page, "</body>") {
+		t.Errorf("want <main>, then the nav, then a plain app.js script at the end of the body:\n%s", page)
+	}
+}
+
+func TestStyleTOC(t *testing.T) {
+	_, ts, _ := newTestServer(t)
+	resp := get(t, ts, pathStyle)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := cssRules(t, string(body))
+	const wide, print = "(min-width: 1360px)", "print"
+	for _, c := range []struct{ media, sel, prop, want string }{
+		{"", ":root", "--toc", "260px"},
+		{"", ":root", "--gap", "40px"},
+		// Hidden unless the window fits the column and the TOC.
+		{"", "nav.toc", "display", "none"},
+		{"", ".toc-switch", "display", "none"},
+		{wide, "body.has-toc .toc-switch", "display", "flex"},
+		{wide, "body.has-toc.toc-on nav.toc", "display", "block"},
+		// The text column keeps its width next to the TOC, 40px between them.
+		{wide, "body.has-toc.toc-on", "display", "grid"},
+		{wide, "body.has-toc.toc-on", "grid-template-columns", "minmax(0, calc(var(--col) + 2 * var(--pad))) var(--toc)"},
+		{wide, "body.has-toc.toc-on", "column-gap", "calc(var(--gap) - var(--pad))"},
+		{wide, "body.has-toc.toc-on", "justify-content", "center"},
+		{"", "nav.toc", "position", "sticky"},
+		{"", ".toc-switch", "position", "fixed"},
+		// Never printed.
+		{print, "nav.toc", "display", "none !important"},
+		{print, ".toc-switch", "display", "none !important"},
+		{print, "body", "display", "block !important"},
+	} {
+		if got := rules[c.media+"|"+c.sel][c.prop]; got != c.want {
+			t.Errorf("@media %q %s { %s } = %q, want %q", c.media, c.sel, c.prop, got, c.want)
+		}
+	}
+}
+
+func TestStyleDarkDimmed(t *testing.T) {
+	_, ts, _ := newTestServer(t)
+	resp := get(t, ts, pathStyle)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := cssRules(t, string(body))
+	const dark = "(prefers-color-scheme: dark)"
+	for _, c := range []struct{ media, sel, prop, want string }{
+		// Dark mode is Primer's Dark Dimmed palette, not near-black.
+		{dark, ":root", "--bg", "#22272e"},
+		{dark, ":root", "--fg", "#adbac7"},
+		{dark, ":root", "--muted", "#768390"},
+		{dark, ":root", "--border", "#444c56"},
+		{dark, ":root", "--code-bg", "#2d333b"},
+		{dark, ":root", "--link", "#539bf5"},
+		{dark, ":root", "--row-alt", "#2d333b"},
+		{dark, ":root", "--active-bg", "rgba(65, 132, 228, 0.1)"},
+		// Light mode stays GitHub light.
+		{"", ":root", "--bg", "#ffffff"},
+		{"", ":root", "--fg", "#1f2328"},
+		{"", ":root", "--muted", "#59636e"},
+		{"", ":root", "--border", "#d1d9e0"},
+		{"", ":root", "--code-bg", "#f6f8fa"},
+		{"", ":root", "--link", "#0969da"},
+		{"", ":root", "--row-alt", "#f6f8fa"},
+		{"", ":root", "--active-bg", "#ddf4ff"},
+		// The TOC and its switch sit on the page color in both modes.
+		{"", "nav.toc", "background", "var(--bg)"},
+		{"", ".toc-switch", "background", "var(--bg)"},
+	} {
+		if got := rules[c.media+"|"+c.sel][c.prop]; got != c.want {
+			t.Errorf("@media %q %s { %s } = %q, want %q", c.media, c.sel, c.prop, got, c.want)
+		}
+	}
+	if !strings.Contains(string(body), "@primer/primitives") {
+		t.Error("style.css does not name the Primer source of its dark colors")
+	}
+}
+
+// pageTOC returns the data-toc value on the served page's body.
+func pageTOC(t *testing.T, url string) string {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`<body [^>]*data-toc="([^"]*)"`).FindSubmatch(body)
+	if m == nil {
+		t.Fatalf("no data-toc on body:\n%s", body)
+	}
+	return string(m[1])
+}
+
+// Not parallel: the cases set MDVIEW_TOC.
+func TestTOCFlagAndEnv(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		env  *string // nil: unset
+		args []string
+		want string
+	}{
+		{"default", nil, nil, "on"},
+		{"empty env", ptr(""), nil, "on"},
+		{"--no-toc", nil, []string{"--no-toc"}, "off"},
+		{"MDVIEW_TOC=0", ptr("0"), nil, "off"},
+		{"MDVIEW_TOC=false", ptr("false"), nil, "off"},
+		{"MDVIEW_TOC=1", ptr("1"), nil, "on"},
+		{"MDVIEW_TOC=true", ptr("true"), nil, "on"},
+		{"MDVIEW_TOC=1 --no-toc", ptr("1"), []string{"--no-toc"}, "off"},
+		{"MDVIEW_TOC=true --no-toc", ptr("true"), []string{"--no-toc"}, "off"},
+		{"MDVIEW_TOC=0 --no-toc=false", ptr("0"), []string{"--no-toc=false"}, "on"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("MDVIEW_TOC", "")
+			if c.env == nil {
+				os.Unsetenv("MDVIEW_TOC")
+			} else {
+				os.Setenv("MDVIEW_TOC", *c.env)
+			}
+			r := startRun(t, append([]string{"--idle", "0"}, c.args...)...)
+			if got := pageTOC(t, r.url); got != c.want {
+				t.Errorf("data-toc = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func ptr(s string) *string { return &s }
+
+// Not parallel: it sets MDVIEW_TOC.
+func TestTOCEnvRefusesBadValues(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "doc.md")
+	write(t, file, "# Doc\n")
+	for _, c := range []struct {
+		env  string
+		args []string
+	}{
+		{"bogus", nil},
+		{"yes", nil},
+		{"off", nil},
+		{"2", nil},
+		{"bogus", []string{"--no-toc"}},
+	} {
+		t.Setenv("MDVIEW_TOC", c.env)
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), append(c.args, file), &stdout, &stderr)
+		if code != 2 || !strings.Contains(stderr.String(), "usage: mdview") || !strings.Contains(stderr.String(), "MDVIEW_TOC") {
+			t.Errorf("MDVIEW_TOC=%s %v: code %d, stderr %q; want code 2 and the usage with MDVIEW_TOC", c.env, c.args, code, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("MDVIEW_TOC=%s %v: stdout %q, want empty", c.env, c.args, stdout.String())
+		}
+	}
+}
+
+func TestUsageNamesNoTOCAndEnv(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), nil, &stdout, &stderr); code != 2 {
+		t.Fatalf("code %d, want 2", code)
+	}
+	for _, want := range []string{"usage: mdview [--port N] [--idle D] [--no-toc] <file.md>", "-no-toc", "MDVIEW_TOC", "--no-toc wins"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("usage lacks %q:\n%s", want, stderr.String())
+		}
+	}
+}
+
+// The page starts from the server's data-toc, unless this tab made a choice.
+func TestAppStartsFromDataTOC(t *testing.T) {
+	_, ts, _ := newTestServer(t)
+	resp := get(t, ts, pathApp)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `set(saved ? saved === "on" : document.body.dataset.toc !== "off");`; !strings.Contains(string(body), want) {
+		t.Errorf("app.js lacks %s", want)
 	}
 }

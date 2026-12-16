@@ -52,6 +52,7 @@ type server struct {
 	file string   // the markdown file
 	root *os.Root // its folder, the only place images are served from
 	port string   // the port the listener is on, for the Host check
+	toc  bool     // whether the page starts with the table of contents shown
 
 	mu      sync.Mutex
 	version string        // the file's mtime and size when last polled
@@ -63,7 +64,7 @@ type server struct {
 	idle      chan struct{} // closed once no stream has been open for idleGrace
 }
 
-func newServer(file string, port int) (*server, error) {
+func newServer(file string, port int, toc bool) (*server, error) {
 	abs, err := filepath.Abs(file)
 	if err != nil {
 		return nil, err
@@ -72,7 +73,7 @@ func newServer(file string, port int) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &server{file: abs, root: root, port: strconv.Itoa(port), changed: make(chan struct{}), idle: make(chan struct{})}
+	s := &server{file: abs, root: root, port: strconv.Itoa(port), toc: toc, changed: make(chan struct{}), idle: make(chan struct{})}
 	s.version, _ = s.stat()
 	return s, nil
 }
@@ -217,12 +218,17 @@ func (s *server) servePage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot render "+filepath.Base(s.file), http.StatusInternalServerError)
 		return
 	}
+	toc := "on"
+	if !s.toc {
+		toc = "off"
+	}
 	var buf bytes.Buffer
 	err = page.Execute(&buf, struct {
 		Title   string
 		Version string
+		TOC     string
 		Body    template.HTML
-	}{filepath.Base(s.file), version, template.HTML(body)})
+	}{filepath.Base(s.file), version, toc, template.HTML(body)})
 	if err != nil {
 		http.Error(w, "cannot render page", http.StatusInternalServerError)
 		return
