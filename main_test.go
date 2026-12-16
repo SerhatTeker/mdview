@@ -691,6 +691,8 @@ func TestStyleTOC(t *testing.T) {
 		{wide, "body.has-toc.toc-on", "grid-template-columns", "minmax(0, calc(var(--col) + 2 * var(--pad))) var(--toc)"},
 		{wide, "body.has-toc.toc-on", "column-gap", "calc(var(--gap) - var(--pad))"},
 		{wide, "body.has-toc.toc-on", "justify-content", "center"},
+		// main fills its track; auto margins would shrink a short page's column.
+		{wide, "body.has-toc.toc-on main", "margin", "0"},
 		{"", "nav.toc", "position", "sticky"},
 		{"", ".toc-switch", "position", "fixed"},
 		// Never printed.

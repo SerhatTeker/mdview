@@ -75,6 +75,12 @@ nav.toc,
   body.has-toc.toc-on nav.toc {
     display: block;
   }
+
+  /* In the grid, auto margins would shrink main to its content, so a short
+     page would get a narrow column. With none, main fills its track. */
+  body.has-toc.toc-on main {
+    margin: 0;
+  }
 }
 
 nav.toc {
